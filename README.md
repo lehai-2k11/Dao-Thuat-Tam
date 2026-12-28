@@ -1,43 +1,56 @@
-# Nhật ký của tôi — bản triển khai
+# Đạo Thuật Tâm (道術心)
 
-Website viết và đọc bài với FastAPI, Jinja2, SQLAlchemy và PostgreSQL/SQLite.
+Website FastAPI + SQLAlchemy + PostgreSQL, giao diện tiếng Việt.
 
-## Có gì trong bản này?
-- Đăng ký, đăng nhập, đăng xuất; tài khoản độc giả và quản trị.
-- Hồ sơ công khai, giới thiệu, ảnh đại diện; theo dõi người viết.
-- Viết bài, sửa bài, lưu nháp, riêng tư hoặc công khai.
-- Chuyên mục và tìm kiếm theo tiêu đề.
-- Lượt đọc, thích, bình luận và trả lời bình luận.
-- Thông báo cơ bản khi có người theo dõi/thích/bình luận.
-- Bảng quản trị quản lý chuyên mục, bài viết, bình luận, khóa/mở khóa tài khoản.
-- Giao diện responsive, chế độ sáng/tối.
+## Triển khai thủ công trên Render
 
-## Chạy local trên Windows
-1. Cài Python 3.11+.
-2. Mở thư mục dự án trong VS Code.
-3. Tạo môi trường: `py -m venv .venv`
-4. Kích hoạt: `.\.venv\Scripts\Activate.ps1`
-5. Cài: `python -m pip install -r requirements.txt`
-6. Sao chép `.env.example` thành `.env`, rồi thay `SECRET_KEY` và `ADMIN_PASSWORD`.
-7. Chạy: `uvicorn app.main:app --reload`
-8. Mở `http://127.0.0.1:8000`
+- Root Directory: để trống
+- Build Command: `pip install -r requirements.txt`
+- Start Command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Python: file `.python-version` ghim Python 3.13
+- `DATABASE_URL`: Internal Database URL của PostgreSQL hiện tại
+- `SECRET_KEY`: chuỗi ngẫu nhiên dài, riêng tư (không dùng giá trị mẫu)
+- `ADMIN_USERNAME`: tên tài khoản quản trị đầu tiên (3-40 ký tự chữ/số/_)
+- `ADMIN_PASSWORD`: mật khẩu khởi tạo Admin, tối thiểu 12 ký tự
 
-Tạo SECRET_KEY mới:
-`python -c "import secrets; print(secrets.token_urlsafe(48))"`
+### Tạo tài khoản Admin đầu tiên
 
-## Triển khai Render + GitHub
-1. Tạo repository GitHub mới, tải lên TOÀN BỘ nội dung thư mục này. Không tải `.env`.
-2. Trong Render chọn **New + → Blueprint**, kết nối repo và Render đọc `render.yaml`.
-3. Khi được hỏi `ADMIN_PASSWORD`, nhập mật khẩu quản trị mạnh. `SECRET_KEY` được Render tự tạo.
-4. Tạo PostgreSQL database trên Render (nếu gói tài khoản còn hỗ trợ), sau đó đặt `DATABASE_URL` trong Web Service thành **Internal Database URL** của database.
-5. Deploy. Kiểm tra `/health`, rồi đăng nhập `/dang-nhap`.
+1. Trong Render → Web Service → Environment, thêm `ADMIN_USERNAME` và `ADMIN_PASSWORD`.
+2. Đặt `SECRET_KEY` bằng chuỗi bí mật ngẫu nhiên dài.
+3. Lưu thay đổi và triển khai lại.
+4. Ứng dụng tự tạo tài khoản Admin nếu tên đó chưa tồn tại. Nếu tài khoản đã tồn tại, ứng dụng nâng vai trò tài khoản đó thành Admin và mở khóa tài khoản; mật khẩu hiện có không bị ghi đè.
+5. Đăng nhập bằng tài khoản này, chọn mục **Quản trị** trên thanh điều hướng.
+6. Sau khi đăng nhập được, có thể giữ hai biến ADMIN_USERNAME/ADMIN_PASSWORD để ứng dụng bảo đảm tài khoản đó luôn giữ vai trò Admin. Không chia sẻ các giá trị này.
 
-Nếu không dùng Blueprint: tạo Web Service, Build Command `pip install -r requirements.txt`, Start Command `uvicorn app.main:app --host 0.0.0.0 --port $PORT`; thêm biến môi trường như trên.
+Nếu đã có một tài khoản trùng `ADMIN_USERNAME`, hãy chắc chắn ông biết mật khẩu hiện tại của tài khoản đó trước khi triển khai.
 
-## Lưu ý quan trọng
-- Render filesystem thường không bền vững ở dịch vụ miễn phí. Ảnh đại diện lưu trong `app/static/uploads`; cần persistent disk hoặc object storage để giữ ảnh qua deploy/restart. Database PostgreSQL là nơi lưu nội dung/tài khoản.
-- `create_all()` chỉ tạo bảng mới, không tự nâng cấp schema của database cũ. Bản này dùng schema mở rộng; tốt nhất tạo database mới hoặc backup trước khi chuyển dữ liệu cũ. Không trỏ bản mới vào database cũ đang có dữ liệu nếu chưa migrate.
-- Đăng ký tài khoản đang mở công khai; quản trị viên có thể khóa tài khoản.
-- Đây là nền tảng cá nhân nhỏ, chưa có xác minh email, khôi phục mật khẩu, giới hạn tốc độ, CAPTCHA, CSRF token đầy đủ, kiểm duyệt tự động hoặc sao lưu tự động. Không lưu thông tin nhạy cảm.
-- Bài viết riêng tư chỉ chủ bài và quản trị viên xem được. Bản nháp không hiện công khai.
-- `SECRET_KEY` phải được giữ cố định sau khi triển khai; thay đổi sẽ làm người dùng bị đăng xuất.
+## Cập nhật từ v1
+
+Bản này dùng migration bổ sung: thêm `role`, `is_active`, `is_deleted` và các bảng quản trị mới. Không chủ động xóa bảng hoặc dữ liệu cũ. Tuy nhiên, luôn nên sao lưu PostgreSQL trước khi cập nhật ứng dụng.
+
+## Chạy thử trên Windows
+
+1. Cài Python 3.13.
+2. Mở PowerShell tại thư mục dự án:
+   `py -3.13 -m venv .venv`
+   `.\.venv\Scripts\Activate.ps1`
+   `pip install -r requirements.txt`
+   `uvicorn app.main:app --reload`
+3. Mở http://127.0.0.1:8000
+
+## Chức năng
+
+- Đăng ký, đăng nhập, đăng xuất.
+- Phân quyền Admin / Moderator / Thành viên.
+- Admin quản lý tài khoản, vai trò Moderator, khóa/mở tài khoản.
+- Admin quản lý chuyên mục và thông báo toàn website.
+- Admin/Moderator kiểm duyệt bài viết, bình luận, báo cáo.
+- Thùng rác bài viết, khôi phục; Admin có thể xóa vĩnh viễn bài trong thùng rác.
+- Nhật ký hoạt động quản trị.
+- Tác giả sửa bài, khóa/mở Đàm Đạo và cấm ngôn người dùng chỉ trong bài của mình.
+- Báo cáo bài viết và bình luận.
+- Nội dung bài viết/bình luận hiển thị dạng văn bản, không cho chèn HTML tùy ý.
+
+## Lưu ý bảo mật và vận hành
+
+Đây là bản nâng cấp chức năng quản trị, chưa phải bản kiểm định bảo mật độc lập. Trước khi mở đăng ký công khai rộng rãi, nên bổ sung CSRF token đầy đủ, giới hạn tốc độ đăng nhập/đăng bình luận, xác minh email, chính sách quyền riêng tư, sao lưu tự động và quy trình xử lý dữ liệu. Dùng HTTPS do Render cung cấp; không đưa các biến bí mật vào GitHub. Nên bật backup PostgreSQL và kiểm tra chính sách lưu trữ của gói đang sử dụng.

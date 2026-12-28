@@ -1,365 +1,502 @@
-import os, re, unicodedata, secrets
-from pathlib import Path
-from contextlib import asynccontextmanager
-from dotenv import load_dotenv
-load_dotenv()
+import os, re, hashlib, secrets
+from datetime import datetime, timezone
+from typing import Optional
 
-from fastapi import FastAPI, Request, Depends, Form, HTTPException, UploadFile, File
+from fastapi import FastAPI, Request, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import select, desc, func
 from starlette.middleware.sessions import SessionMiddleware
-from .database import Base, engine, get_db, SessionLocal
-from .models import User, Post, Category, Comment, Like, Follow, Notification
-from .security import hash_password, verify_password
+from sqlalchemy import (
+    create_engine, String, Text, DateTime, ForeignKey, Boolean, Integer,
+    select, desc, inspect, text, func
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker, Session
 
-BASE = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE / "static" / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./dao_thuat_tam.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
-def slugify(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
-    value = re.sub(r"[^a-zA-Z0-9]+", "-", value.lower()).strip("-")
-    return value or "bai-viet"
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(300))
+    role: Mapped[str] = mapped_column(String(20), default="member")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Article(Base):
+    __tablename__ = "articles"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    title: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(80), default="Tạp luận")
+    excerpt: Mapped[str] = mapped_column(String(350), default="")
+    content: Mapped[str] = mapped_column(Text)
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    author: Mapped[User] = relationship()
+
+class Comment(Base):
+    __tablename__ = "comments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    article_id: Mapped[int] = mapped_column(ForeignKey("articles.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    parent_id: Mapped[Optional[int]] = mapped_column(ForeignKey("comments.id"), nullable=True)
+    content: Mapped[str] = mapped_column(Text)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    user: Mapped[User] = relationship()
+    parent: Mapped[Optional["Comment"]] = relationship(remote_side="Comment.id")
+
+class ArticleMute(Base):
+    __tablename__ = "article_mutes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    article_id: Mapped[int] = mapped_column(ForeignKey("articles.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Category(Base):
+    __tablename__ = "categories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Report(Base):
+    __tablename__ = "reports"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reporter_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    article_id: Mapped[Optional[int]] = mapped_column(ForeignKey("articles.id"), nullable=True)
+    comment_id: Mapped[Optional[int]] = mapped_column(ForeignKey("comments.id"), nullable=True)
+    reason: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    reporter: Mapped[User] = relationship()
+
+class SiteNotice(Base):
+    __tablename__ = "site_notices"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(180))
+    content: Mapped[str] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class AdminLog(Base):
+    __tablename__ = "admin_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    action: Mapped[str] = mapped_column(String(120))
+    detail: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    actor: Mapped[Optional[User]] = relationship()
+
+Base.metadata.create_all(engine)
+
+# Additive migrations: keep existing v1 records and tables.
+def migrate_existing_database():
+    inspector = inspect(engine)
+    additions = {
+        "users": [
+            ("role", "VARCHAR(20) NOT NULL DEFAULT 'member'"),
+            ("is_active", "BOOLEAN NOT NULL DEFAULT TRUE"),
+        ],
+        "articles": [("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE")],
+        "comments": [("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE")],
+    }
+    with engine.begin() as conn:
+        for table, columns in additions.items():
+            existing = {c["name"] for c in inspect(conn).get_columns(table)}
+            for name, definition in columns:
+                if name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
+
+migrate_existing_database()
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return salt.hex() + "$" + digest.hex()
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+        test = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+        return secrets.compare_digest(test.hex(), digest_hex)
+    except Exception:
+        return False
+
+def bootstrap_admin():
+    username = os.getenv("ADMIN_USERNAME", "").strip()
+    password = os.getenv("ADMIN_PASSWORD", "")
+    if not username or not password:
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,40}", username) or len(password) < 12:
+        raise RuntimeError("ADMIN_USERNAME phải 3-40 ký tự chữ/số/_ và ADMIN_PASSWORD tối thiểu 12 ký tự.")
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.username == username))
+        if user:
+            user.role, user.is_active = "admin", True
+        else:
+            user = User(username=username, password_hash=hash_password(password), role="admin", is_active=True)
+            db.add(user)
+        db.commit()
+
+bootstrap_admin()
+
+with SessionLocal() as _db:
+    if not _db.scalar(select(Category.id).limit(1)):
+        _db.add_all([Category(name=n) for n in ["Đạo Đức Kinh", "Đạo gia", "Võ học", "Đạo và Thuật", "Tạp luận"]])
+        _db.commit()
+
+app = FastAPI(title="Đạo Thuật Tâm")
+secret_key = os.getenv("SECRET_KEY")
+if not secret_key and os.getenv("RENDER"):
+    raise RuntimeError("Thiếu SECRET_KEY trên Render. Hãy thêm biến môi trường SECRET_KEY.")
+app.add_middleware(SessionMiddleware, secret_key=secret_key or "local-development-only-change-me")
+app.mount("/static", StaticFiles(directory="app/static"), name="static")
+templates = Jinja2Templates(directory="app/templates")
+
+DEFAULT_CATEGORIES = ["Đạo Đức Kinh", "Đạo gia", "Võ học", "Đạo và Thuật", "Tạp luận"]
 
 def current_user(request: Request, db: Session):
-    uid = request.session.get("user_id")
-    user = db.get(User, uid) if uid else None
-    return user if user and user.is_active else None
-
-def require_user(request: Request, db: Session):
-    user = current_user(request, db)
-    if not user:
-        raise HTTPException(303, headers={"Location": "/dang-nhap"})
+    uid = request.session.get("uid")
+    if not uid:
+        return None
+    user = db.get(User, uid)
+    if user and not user.is_active:
+        request.session.clear()
+        return None
     return user
 
-def require_admin(request: Request, db: Session):
-    user = require_user(request, db)
-    if not user.is_admin:
-        raise HTTPException(403, "Bạn không có quyền quản trị.")
-    return user
+def page(request, db, name, **context):
+    me = current_user(request, db)
+    notices = db.scalars(select(SiteNotice).where(SiteNotice.is_active == True).order_by(desc(SiteNotice.created_at)).limit(3)).all()
+    categories = db.scalars(select(Category).order_by(Category.name)).all()
+    names = [c.name for c in categories] or DEFAULT_CATEGORIES
+    return templates.TemplateResponse(name, {
+        "request": request, "me": me, "notices": notices,
+        "categories": names, **context
+    })
 
-def render(request, template, **context):
-    return templates.TemplateResponse(template, {"request": request, "user": context.pop("user", None), **context})
+def require_login(request, db):
+    me = current_user(request, db)
+    if not me:
+        raise HTTPException(401, "Vui lòng đăng nhập.")
+    return me
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        username = os.getenv("ADMIN_USERNAME", "admin").strip()
-        password = os.getenv("ADMIN_PASSWORD", "")
-        if password and not db.scalar(select(User).where(User.username == username)):
-            db.add(User(username=username, display_name="Quản trị viên", password_hash=hash_password(password), is_admin=True))
-            db.commit()
-        if not db.scalar(select(Category)):
-            for name in ["Tâm sự", "Nhật ký", "Chiêm nghiệm", "Đạo học", "Tản văn", "Quan điểm", "Khác"]:
-                db.add(Category(name=name, slug=slugify(name)))
-            db.commit()
-    yield
+def require_staff(request, db, admin_only=False):
+    me = require_login(request, db)
+    allowed = ("admin",) if admin_only else ("admin", "moderator")
+    if me.role not in allowed:
+        raise HTTPException(403, "Bạn không có quyền thực hiện thao tác này.")
+    return me
 
-app = FastAPI(title="Nhật ký của tôi", lifespan=lifespan)
-app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "unsafe-local-dev-key-change-me"), same_site="lax", https_only=os.getenv("HTTPS_ONLY", "0") == "1")
-app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
-templates = Jinja2Templates(directory=str(BASE / "templates"))
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
+def log_action(db, actor, action, detail=""):
+    db.add(AdminLog(actor_id=actor.id if actor else None, action=action, detail=detail[:500]))
 
 @app.get("/", response_class=HTMLResponse)
-def home(request: Request, q: str = "", db: Session = Depends(get_db)):
-    """Trang chủ hiển thị các chuyên mục; tìm kiếm mới hiển thị danh sách bài phù hợp."""
-    user = current_user(request, db)
-    categories = db.scalars(select(Category).order_by(Category.name, Category.id)).all()
-    category_counts = dict(db.execute(
-        select(Post.category_id, func.count(Post.id))
-        .where(Post.is_public == True, Post.is_draft == False, Post.category_id.is_not(None))
-        .group_by(Post.category_id)
-    ).all())
+def home(request: Request):
+    with SessionLocal() as db:
+        articles = db.scalars(select(Article).where(Article.is_deleted == False).order_by(desc(Article.created_at))).all()
+        return page(request, db, "index.html", articles=articles)
 
-    search_posts = []
-    if q.strip():
-        search_posts = db.scalars(
-            select(Post).options(joinedload(Post.category), joinedload(Post.author))
-            .where(Post.is_public == True, Post.is_draft == False,
-                   Post.title.ilike(f"%{q.strip()[:80]}%"))
-            .order_by(desc(Post.created_at), desc(Post.id)).limit(60)
-        ).all()
-
-    return render(request, "home.html", categories=categories,
-                  category_counts=category_counts, search_posts=search_posts,
-                  q=q, user=user)
-
-@app.get("/chuyen-muc/{slug}", response_class=HTMLResponse)
-def category_page(slug: str, request: Request, db: Session = Depends(get_db)):
-    category = db.scalar(select(Category).where(Category.slug == slug))
-    if not category:
-        raise HTTPException(404, "Không tìm thấy chuyên mục.")
-
-    # Chỉ đánh số các bài công khai đang hiển thị trong chuyên mục.
-    # Số 1 là bài được tạo sớm nhất; khi chuyển chuyên mục, thứ tự tự tính lại.
-    posts = db.scalars(
-        select(Post).options(joinedload(Post.author), joinedload(Post.category))
-        .where(Post.category_id == category.id,
-               Post.is_public == True, Post.is_draft == False)
-        .order_by(Post.created_at, Post.id)
-    ).all()
-    post_numbers = {post.id: index for index, post in enumerate(posts, start=1)}
-    return render(request, "category.html", category=category, posts=posts,
-                  post_numbers=post_numbers, user=current_user(request, db))
-
-@app.get("/bai/{slug}", response_class=HTMLResponse)
-def read_post(slug: str, request: Request, db: Session = Depends(get_db)):
-    post = db.scalar(select(Post).options(joinedload(Post.category), joinedload(Post.author)).where(Post.slug == slug))
-    user = current_user(request, db)
-    if not post or (not post.is_public and not (user and (user.is_admin or user.id == post.author_id))):
-        raise HTTPException(404, "Không tìm thấy bài viết.")
-    post.views += 1
-    db.commit()
-    comments = db.scalars(select(Comment).options(joinedload(Comment.author)).where(Comment.post_id == post.id, Comment.approved == True, Comment.parent_id == None).order_by(Comment.created_at)).all()
-    liked = bool(user and db.scalar(select(Like.id).where(Like.user_id == user.id, Like.post_id == post.id)))
-    return render(request, "post.html", post=post, comments=comments, liked=liked, user=user)
-
-@app.get("/dang-ky", response_class=HTMLResponse)
+@app.get("/register", response_class=HTMLResponse)
 def register_page(request: Request):
-    return render(request, "auth.html", mode="register", error=None)
+    with SessionLocal() as db:
+        return page(request, db, "register.html", error=None)
 
-@app.post("/dang-ky")
-def register(request: Request, username: str = Form(...), display_name: str = Form(...), password: str = Form(...), confirm: str = Form(...), db: Session = Depends(get_db)):
-    username, display_name = username.strip().lower(), display_name.strip()
-    error = None
-    if not re.fullmatch(r"[a-z0-9_]{3,40}", username): error = "Tên đăng nhập dùng 3–40 ký tự: chữ thường, số hoặc dấu gạch dưới."
-    elif not 2 <= len(display_name) <= 80: error = "Tên hiển thị cần từ 2 đến 80 ký tự."
-    elif len(password) < 10: error = "Mật khẩu cần ít nhất 10 ký tự."
-    elif password != confirm: error = "Hai mật khẩu chưa khớp."
-    elif db.scalar(select(User).where(User.username == username)): error = "Tên đăng nhập đã được sử dụng."
-    if error:
-        return render(request, "auth.html", mode="register", error=error)
-    user = User(username=username, display_name=display_name, password_hash=hash_password(password))
-    db.add(user); db.commit()
-    request.session.clear(); request.session["user_id"] = user.id
-    return RedirectResponse("/tai-khoan", status_code=303)
+@app.post("/register")
+def register(request: Request, username: str = Form(...), password: str = Form(...)):
+    username = username.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,40}", username) or len(password) < 8:
+        with SessionLocal() as db:
+            return page(request, db, "register.html", error="Tên đăng nhập 3–40 ký tự (chữ, số, _); mật khẩu tối thiểu 8 ký tự.")
+    with SessionLocal() as db:
+        if db.scalar(select(User).where(User.username == username)):
+            return page(request, db, "register.html", error="Tên đăng nhập đã tồn tại.")
+        user = User(username=username, password_hash=hash_password(password))
+        db.add(user); db.commit(); db.refresh(user)
+        request.session["uid"] = user.id
+    return RedirectResponse("/", status_code=303)
 
-@app.get("/dang-nhap", response_class=HTMLResponse)
+@app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
-    return render(request, "auth.html", mode="login", error=None)
+    with SessionLocal() as db:
+        return page(request, db, "login.html", error=None)
 
-@app.post("/dang-nhap")
-def login(request: Request, username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.username == username.strip().lower(), User.is_active == True))
-    if not user or not verify_password(password, user.password_hash):
-        return render(request, "auth.html", mode="login", error="Tên đăng nhập hoặc mật khẩu chưa đúng.")
-    request.session.clear(); request.session["user_id"] = user.id
-    return RedirectResponse("/quan-tri" if user.is_admin else "/tai-khoan", status_code=303)
+@app.post("/login")
+def login(request: Request, username: str = Form(...), password: str = Form(...)):
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.username == username.strip()))
+        if not user or not user.is_active or not verify_password(password, user.password_hash):
+            return page(request, db, "login.html", error="Tên đăng nhập, mật khẩu không đúng hoặc tài khoản đã bị khóa.")
+        request.session.clear()
+        request.session["uid"] = user.id
+    return RedirectResponse("/", status_code=303)
 
-@app.post("/dang-xuat")
+@app.post("/logout")
 def logout(request: Request):
     request.session.clear()
     return RedirectResponse("/", status_code=303)
 
-@app.get("/tai-khoan", response_class=HTMLResponse)
-def account(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    posts = db.scalars(select(Post).where(Post.author_id == user.id).order_by(desc(Post.updated_at))).all()
-    notifications = db.scalars(select(Notification).where(Notification.user_id == user.id).order_by(desc(Notification.created_at)).limit(30)).all()
-    follower_count = db.scalar(select(func.count(Follow.id)).where(Follow.following_id == user.id))
-    following_count = db.scalar(select(func.count(Follow.id)).where(Follow.follower_id == user.id))
-    return render(request, "account.html", user=user, posts=posts, notifications=notifications, follower_count=follower_count, following_count=following_count)
+@app.get("/write", response_class=HTMLResponse)
+def write_page(request: Request):
+    with SessionLocal() as db:
+        if not current_user(request, db): return RedirectResponse("/login", status_code=303)
+        return page(request, db, "write.html", error=None)
 
-@app.post("/tai-khoan/cap-nhat")
-def update_account(request: Request, display_name: str = Form(...), bio: str = Form(""), db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    display_name = display_name.strip()
-    if not 2 <= len(display_name) <= 80 or len(bio) > 500:
-        raise HTTPException(400, "Thông tin hồ sơ không hợp lệ.")
-    user.display_name, user.bio = display_name, bio.strip()
-    db.commit()
-    return RedirectResponse("/tai-khoan", status_code=303)
+@app.post("/write")
+def write_article(request: Request, title: str = Form(...), category: str = Form("Tạp luận"),
+                  excerpt: str = Form(""), content: str = Form(...)):
+    with SessionLocal() as db:
+        me = current_user(request, db)
+        if not me: return RedirectResponse("/login", status_code=303)
+        title, category, content = title.strip(), category.strip()[:80], content.strip()
+        if not title or not content:
+            return page(request, db, "write.html", error="Tiêu đề và nội dung không được để trống.")
+        article = Article(author_id=me.id, title=title[:180], category=category or "Tạp luận",
+                          excerpt=excerpt.strip()[:350], content=content)
+        db.add(article); db.commit(); db.refresh(article)
+        return RedirectResponse(f"/article/{article.id}", status_code=303)
 
-@app.post("/tai-khoan/anh-dai-dien")
-async def avatar_upload(request: Request, avatar: UploadFile = File(...), db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    allowed = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
-    if avatar.content_type not in allowed: raise HTTPException(400, "Chỉ nhận ảnh JPG, PNG hoặc WEBP.")
-    data = await avatar.read()
-    limit = int(os.getenv("MAX_UPLOAD_MB", "5")) * 1024 * 1024
-    if len(data) > limit: raise HTTPException(400, "Ảnh vượt quá dung lượng cho phép.")
-    filename = f"avatar_{user.id}_{secrets.token_hex(8)}{allowed[avatar.content_type]}"
-    (UPLOAD_DIR / filename).write_bytes(data)
-    user.avatar = f"/static/uploads/{filename}"
-    db.commit()
-    return RedirectResponse("/tai-khoan", status_code=303)
+@app.get("/article/{article_id}", response_class=HTMLResponse)
+def article_page(request: Request, article_id: int):
+    with SessionLocal() as db:
+        article = db.get(Article, article_id)
+        if not article or article.is_deleted: raise HTTPException(404, "Không tìm thấy bài viết")
+        comments = db.scalars(select(Comment).where(Comment.article_id == article_id, Comment.is_deleted == False).order_by(Comment.created_at)).all()
+        muted_ids = set(db.scalars(select(ArticleMute.user_id).where(ArticleMute.article_id == article_id)).all())
+        return page(request, db, "article.html", article=article, comments=comments, muted_ids=muted_ids)
 
-@app.get("/nguoi-dung/{username}", response_class=HTMLResponse)
-def public_profile(username: str, request: Request, db: Session = Depends(get_db)):
-    profile = db.scalar(select(User).where(User.username == username, User.is_active == True))
-    if not profile: raise HTTPException(404)
-    viewer = current_user(request, db)
-    posts = db.scalars(select(Post).options(joinedload(Post.category)).where(Post.author_id == profile.id, Post.is_public == True, Post.is_draft == False).order_by(desc(Post.created_at))).all()
-    followers = db.scalar(select(func.count(Follow.id)).where(Follow.following_id == profile.id))
-    following = db.scalar(select(func.count(Follow.id)).where(Follow.follower_id == profile.id))
-    is_following = bool(viewer and viewer.id != profile.id and db.scalar(select(Follow.id).where(Follow.follower_id == viewer.id, Follow.following_id == profile.id)))
-    return render(request, "profile.html", profile=profile, posts=posts, followers=followers, following=following, is_following=is_following, user=viewer)
-
-@app.post("/nguoi-dung/{username}/theo-doi")
-def follow_user(username: str, request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    target = db.scalar(select(User).where(User.username == username, User.is_active == True))
-    if not target or target.id == user.id: raise HTTPException(400)
-    existing = db.scalar(select(Follow).where(Follow.follower_id == user.id, Follow.following_id == target.id))
-    if existing:
-        db.delete(existing)
-    else:
-        db.add(Follow(follower_id=user.id, following_id=target.id))
-        db.add(Notification(user_id=target.id, message=f"{user.display_name or user.username} đã theo dõi bạn.", url=f"/nguoi-dung/{user.username}"))
-    db.commit()
-    return RedirectResponse(f"/nguoi-dung/{username}", status_code=303)
-
-@app.get("/viet-bai", response_class=HTMLResponse)
-def editor(request: Request, post_id: int = 0, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    post = db.get(Post, post_id) if post_id else None
-    if post and post.author_id != user.id and not user.is_admin: raise HTTPException(403)
-    categories = db.scalars(select(Category).order_by(Category.name)).all()
-    return render(request, "editor.html", post=post, categories=categories, user=user)
-
-@app.post("/viet-bai")
-def save_post(request: Request, title: str = Form(...), excerpt: str = Form(""), content: str = Form(...), category_id: int = Form(...), visibility: str = Form("draft"), post_id: int = Form(0), db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    title, content = title.strip(), content.strip()
-    category = db.get(Category, category_id)
-    if not title or len(title) > 200 or not content or not category: raise HTTPException(400, "Thiếu hoặc sai dữ liệu bài viết.")
-    post = db.get(Post, post_id) if post_id else None
-    if post and post.author_id != user.id and not user.is_admin: raise HTTPException(403)
-    if not post:
-        base = slugify(title); slug = base; i = 2
-        while db.scalar(select(Post).where(Post.slug == slug)):
-            slug = f"{base}-{i}"; i += 1
-        post = Post(slug=slug, author_id=user.id)
-        db.add(post)
-    post.title, post.excerpt, post.content, post.category_id = title, excerpt.strip()[:350], content, category.id
-    post.is_draft = visibility == "draft"
-    post.is_public = visibility == "public"
-    db.commit()
-    return RedirectResponse(f"/bai/{post.slug}" if post.is_public else "/tai-khoan", status_code=303)
-
-@app.post("/bai/{slug}/thich")
-def toggle_like(slug: str, request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    post = db.scalar(select(Post).where(Post.slug == slug, Post.is_public == True))
-    if not post: raise HTTPException(404)
-    existing = db.scalar(select(Like).where(Like.user_id == user.id, Like.post_id == post.id))
-    if existing: db.delete(existing)
-    else:
-        db.add(Like(user_id=user.id, post_id=post.id))
-        if post.author_id != user.id:
-            db.add(Notification(user_id=post.author_id, message=f"{user.display_name or user.username} đã thích bài viết “{post.title[:80]}”.", url=f"/bai/{post.slug}"))
-    db.commit()
-    return RedirectResponse(f"/bai/{slug}", status_code=303)
-
-@app.post("/bai/{slug}/binh-luan")
-def add_comment(slug: str, request: Request, content: str = Form(...), parent_id: int = Form(0), db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    post = db.scalar(select(Post).where(Post.slug == slug, Post.is_public == True))
-    if not post or not content.strip() or len(content) > 4000: raise HTTPException(400, "Bình luận không hợp lệ.")
-    parent = db.get(Comment, parent_id) if parent_id else None
-    if parent and (parent.post_id != post.id or parent.parent_id is not None): raise HTTPException(400)
-    comment = Comment(content=content.strip(), author_id=user.id, post_id=post.id, parent_id=parent.id if parent else None)
-    db.add(comment)
-    if post.author_id != user.id:
-        db.add(Notification(user_id=post.author_id, message=f"{user.display_name or user.username} đã bình luận bài viết “{post.title[:80]}”.", url=f"/bai/{post.slug}"))
-    db.commit()
-    return RedirectResponse(f"/bai/{slug}#binh-luan", status_code=303)
-
-@app.get("/quan-tri", response_class=HTMLResponse)
-def admin(request: Request, db: Session = Depends(get_db)):
-    user = require_admin(request, db)
-    posts = db.scalars(select(Post).options(joinedload(Post.author), joinedload(Post.category)).order_by(desc(Post.created_at))).all()
-    # Số thứ tự được tính riêng trong từng chuyên mục, bài cũ nhất là số 1.
-    # Bài chưa thuộc chuyên mục sẽ không có số thứ tự.
-    ordered_category_posts = db.execute(
-        select(Post.id, Post.category_id)
-        .where(Post.category_id.is_not(None))
-        .order_by(Post.category_id, Post.created_at, Post.id)
-    ).all()
-    category_counters = {}
-    post_numbers = {}
-    for post_id, category_id in ordered_category_posts:
-        category_counters[category_id] = category_counters.get(category_id, 0) + 1
-        post_numbers[post_id] = category_counters[category_id]
-    categories = db.scalars(select(Category).order_by(Category.name)).all()
-    comments = db.scalars(select(Comment).options(joinedload(Comment.post), joinedload(Comment.author)).order_by(desc(Comment.created_at)).limit(100)).all()
-    users = db.scalars(select(User).order_by(desc(User.created_at)).limit(100)).all()
-    return render(request, "admin.html", user=user, posts=posts, post_numbers=post_numbers, categories=categories, comments=comments, users=users)
-
-@app.post("/quan-tri/chuyen-muc-moi")
-def create_category(request: Request, name: str = Form(...), db: Session = Depends(get_db)):
-    require_admin(request, db)
-    name = name.strip()
-    if name and len(name) <= 100 and not db.scalar(select(Category).where(Category.name == name)):
-        base = slugify(name); slug = base; i = 2
-        while db.scalar(select(Category).where(Category.slug == slug)):
-            slug = f"{base}-{i}"; i += 1
-        db.add(Category(name=name, slug=slug)); db.commit()
-    return RedirectResponse("/quan-tri#chuyen-muc", status_code=303)
-
-@app.post("/quan-tri/chuyen-muc/{category_id}/sua")
-def rename_category(category_id: int, request: Request, name: str = Form(...), db: Session = Depends(get_db)):
-    require_admin(request, db)
-    category = db.get(Category, category_id)
-    name = name.strip()
-    if category and name and len(name) <= 100:
-        duplicate = db.scalar(select(Category).where(Category.name == name, Category.id != category_id))
-        if not duplicate:
-            base = slugify(name)
-            slug = base
-            i = 2
-            while db.scalar(select(Category).where(Category.slug == slug, Category.id != category_id)):
-                slug = f"{base}-{i}"
-                i += 1
-            category.name = name
-            category.slug = slug
-            db.commit()
-    return RedirectResponse("/quan-tri#chuyen-muc", status_code=303)
-
-@app.post("/quan-tri/chuyen-muc/chuyen-bai")
-def bulk_move_posts(request: Request, category_id: int = Form(...), post_ids: list[int] = Form([]), db: Session = Depends(get_db)):
-    require_admin(request, db)
-    category = db.get(Category, category_id)
-    if category and post_ids:
-        posts = db.scalars(select(Post).where(Post.id.in_(set(post_ids)))).all()
-        for post in posts:
-            post.category_id = category.id
+@app.post("/article/{article_id}/comment")
+def add_comment(request: Request, article_id: int, content: str = Form(...), parent_id: Optional[int] = Form(None)):
+    with SessionLocal() as db:
+        me = current_user(request, db); article = db.get(Article, article_id)
+        if not article or article.is_deleted: raise HTTPException(404)
+        if not me: return RedirectResponse("/login", status_code=303)
+        if not me.is_active: raise HTTPException(403)
+        muted = db.scalar(select(ArticleMute).where(ArticleMute.article_id == article_id, ArticleMute.user_id == me.id))
+        if article.locked or muted: raise HTTPException(403, "Bài viết đã khóa đàm đạo hoặc bạn bị cấm ngôn tại bài này.")
+        content = content.strip()
+        if not content or len(content) > 4000: raise HTTPException(400, "Nội dung phải từ 1 đến 4000 ký tự.")
+        if parent_id:
+            parent = db.get(Comment, parent_id)
+            if not parent or parent.article_id != article_id or parent.is_deleted: raise HTTPException(400, "Phản hồi không hợp lệ.")
+        db.add(Comment(article_id=article_id, user_id=me.id, parent_id=parent_id, content=content))
         db.commit()
-    return RedirectResponse("/quan-tri#bai-viet", status_code=303)
+    return RedirectResponse(f"/article/{article_id}#discussion", status_code=303)
 
-@app.post("/quan-tri/bai/{post_id}/xoa")
-def delete_post(post_id: int, request: Request, db: Session = Depends(get_db)):
-    require_admin(request, db)
-    post = db.get(Post, post_id)
-    if post: db.delete(post); db.commit()
-    return RedirectResponse("/quan-tri#bai-viet", status_code=303)
+@app.post("/article/{article_id}/mute/{user_id}")
+def mute_user(request: Request, article_id: int, user_id: int):
+    with SessionLocal() as db:
+        me = current_user(request, db); article = db.get(Article, article_id)
+        if not me: return RedirectResponse("/login", status_code=303)
+        if not article or article.author_id != me.id: raise HTTPException(403, "Chỉ tác giả mới có quyền quản lý.")
+        if user_id == me.id: raise HTTPException(400, "Không thể tự cấm ngôn chính mình.")
+        if not db.scalar(select(ArticleMute).where(ArticleMute.article_id == article_id, ArticleMute.user_id == user_id)):
+            db.add(ArticleMute(article_id=article_id, user_id=user_id)); db.commit()
+    return RedirectResponse(f"/article/{article_id}#discussion", status_code=303)
 
-@app.post("/quan-tri/binh-luan/{comment_id}/xoa")
-def remove_comment(comment_id: int, request: Request, db: Session = Depends(get_db)):
-    require_admin(request, db)
-    comment = db.get(Comment, comment_id)
-    if comment: db.delete(comment); db.commit()
-    return RedirectResponse("/quan-tri#binh-luan", status_code=303)
+@app.post("/article/{article_id}/unmute/{user_id}")
+def unmute_user(request: Request, article_id: int, user_id: int):
+    with SessionLocal() as db:
+        me = current_user(request, db); article = db.get(Article, article_id)
+        if not me: return RedirectResponse("/login", status_code=303)
+        if not article or article.author_id != me.id: raise HTTPException(403, "Chỉ tác giả mới có quyền quản lý.")
+        mute = db.scalar(select(ArticleMute).where(ArticleMute.article_id == article_id, ArticleMute.user_id == user_id))
+        if mute: db.delete(mute); db.commit()
+    return RedirectResponse(f"/article/{article_id}#discussion", status_code=303)
 
-@app.post("/quan-tri/nguoi-dung/{user_id}/khoa")
-def toggle_user(user_id: int, request: Request, db: Session = Depends(get_db)):
-    admin_user = require_admin(request, db)
-    target = db.get(User, user_id)
-    if target and target.id != admin_user.id and not target.is_admin:
-        target.is_active = not target.is_active; db.commit()
-    return RedirectResponse("/quan-tri#nguoi-dung", status_code=303)
+@app.post("/article/{article_id}/lock")
+def toggle_lock(request: Request, article_id: int):
+    with SessionLocal() as db:
+        me = current_user(request, db); article = db.get(Article, article_id)
+        if not me: return RedirectResponse("/login", status_code=303)
+        if not article or article.author_id != me.id: raise HTTPException(403)
+        article.locked = not article.locked; db.commit()
+    return RedirectResponse(f"/article/{article_id}#discussion", status_code=303)
 
-@app.post("/thong-bao/da-doc")
-def mark_notifications(request: Request, db: Session = Depends(get_db)):
-    user = require_user(request, db)
-    db.query(Notification).filter(Notification.user_id == user.id).update({"is_read": True})
-    db.commit()
-    return RedirectResponse("/tai-khoan#thong-bao", status_code=303)
+@app.post("/article/{article_id}/report")
+def report_article(request: Request, article_id: int, reason: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_login(request, db); article = db.get(Article, article_id)
+        if not article or article.is_deleted: raise HTTPException(404)
+        reason = reason.strip()[:500]
+        if not reason: raise HTTPException(400, "Vui lòng nêu lý do báo cáo.")
+        db.add(Report(reporter_id=me.id, article_id=article_id, reason=reason)); db.commit()
+    return RedirectResponse(f"/article/{article_id}#discussion", status_code=303)
+
+@app.post("/comment/{comment_id}/report")
+def report_comment(request: Request, comment_id: int, reason: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_login(request, db); comment = db.get(Comment, comment_id)
+        if not comment or comment.is_deleted: raise HTTPException(404)
+        reason = reason.strip()[:500]
+        if not reason: raise HTTPException(400)
+        db.add(Report(reporter_id=me.id, comment_id=comment_id, article_id=comment.article_id, reason=reason)); db.commit()
+    return RedirectResponse(f"/article/{comment.article_id}#discussion", status_code=303)
+
+@app.post("/article/{article_id}/edit")
+def edit_article(request: Request, article_id: int, title: str = Form(...), category: str = Form(...), excerpt: str = Form(""), content: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_login(request, db); article = db.get(Article, article_id)
+        if not article or article.is_deleted: raise HTTPException(404)
+        if article.author_id != me.id and me.role not in ("admin", "moderator"): raise HTTPException(403)
+        if not title.strip() or not content.strip(): raise HTTPException(400)
+        article.title, article.category = title.strip()[:180], category.strip()[:80] or "Tạp luận"
+        article.excerpt, article.content = excerpt.strip()[:350], content.strip()
+        db.commit()
+    return RedirectResponse(f"/article/{article_id}", status_code=303)
+
+@app.post("/article/{article_id}/delete")
+def delete_article(request: Request, article_id: int):
+    with SessionLocal() as db:
+        me = require_login(request, db); article = db.get(Article, article_id)
+        if not article: raise HTTPException(404)
+        if article.author_id != me.id and me.role not in ("admin", "moderator"): raise HTTPException(403)
+        article.is_deleted = True
+        log_action(db, me, "Đưa bài viết vào thùng rác", f"#{article.id} {article.title}")
+        db.commit()
+    return RedirectResponse("/", status_code=303)
+
+@app.post("/comment/{comment_id}/delete")
+def delete_comment(request: Request, comment_id: int):
+    with SessionLocal() as db:
+        me = require_login(request, db); comment = db.get(Comment, comment_id)
+        if not comment: raise HTTPException(404)
+        article = db.get(Article, comment.article_id)
+        if comment.user_id != me.id and me.role not in ("admin", "moderator") and (not article or article.author_id != me.id):
+            raise HTTPException(403)
+        comment.is_deleted = True
+        log_action(db, me, "Ẩn bình luận", f"Bình luận #{comment.id}")
+        db.commit()
+    return RedirectResponse(f"/article/{comment.article_id}#discussion", status_code=303)
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_dashboard(request: Request, tab: str = "overview"):
+    with SessionLocal() as db:
+        me = require_staff(request, db)
+        users = db.scalars(select(User).order_by(desc(User.created_at)).limit(200)).all()
+        articles = db.scalars(select(Article).where(Article.is_deleted == False).order_by(desc(Article.created_at)).limit(200)).all()
+        trash_articles = db.scalars(select(Article).where(Article.is_deleted == True).order_by(desc(Article.created_at)).limit(100)).all()
+        comments = db.scalars(select(Comment).where(Comment.is_deleted == False).order_by(desc(Comment.created_at)).limit(100)).all()
+        reports = db.scalars(select(Report).order_by(desc(Report.created_at)).limit(200)).all()
+        categories = db.scalars(select(Category).order_by(Category.name)).all()
+        notices = db.scalars(select(SiteNotice).order_by(desc(SiteNotice.created_at)).limit(50)).all()
+        logs = db.scalars(select(AdminLog).order_by(desc(AdminLog.created_at)).limit(100)).all()
+        stats = {
+            "users": db.scalar(select(func.count(User.id))) or 0,
+            "articles": db.scalar(select(func.count(Article.id)).where(Article.is_deleted == False)) or 0,
+            "comments": db.scalar(select(func.count(Comment.id)).where(Comment.is_deleted == False)) or 0,
+            "reports": db.scalar(select(func.count(Report.id)).where(Report.status == "open")) or 0,
+        }
+        return page(request, db, "admin.html", tab=tab, users=users, articles=articles,
+                    trash_articles=trash_articles, comments=comments, reports=reports,
+                    admin_categories=categories, admin_notices=notices, logs=logs, stats=stats)
+
+@app.post("/admin/users/{user_id}/role")
+def admin_user_role(request: Request, user_id: int, role: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); user = db.get(User, user_id)
+        if not user: raise HTTPException(404)
+        if user.id == me.id: raise HTTPException(400, "Không thể tự thay đổi quyền của chính mình.")
+        if role not in ("member", "moderator"): raise HTTPException(400)
+        user.role = role; log_action(db, me, "Thay đổi vai trò", f"{user.username}: {role}"); db.commit()
+    return RedirectResponse("/admin?tab=users", status_code=303)
+
+@app.post("/admin/users/{user_id}/status")
+def admin_user_status(request: Request, user_id: int, status: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); user = db.get(User, user_id)
+        if not user: raise HTTPException(404)
+        if user.id == me.id: raise HTTPException(400, "Không thể tự khóa tài khoản của mình.")
+        user.is_active = status == "active"
+        log_action(db, me, "Thay đổi trạng thái tài khoản", f"{user.username}: {'active' if user.is_active else 'locked'}")
+        db.commit()
+    return RedirectResponse("/admin?tab=users", status_code=303)
+
+@app.post("/admin/articles/{article_id}/restore")
+def restore_article(request: Request, article_id: int):
+    with SessionLocal() as db:
+        me = require_staff(request, db); article = db.get(Article, article_id)
+        if not article: raise HTTPException(404)
+        article.is_deleted = False; log_action(db, me, "Khôi phục bài viết", f"#{article.id} {article.title}"); db.commit()
+    return RedirectResponse("/admin?tab=trash", status_code=303)
+
+@app.post("/admin/articles/{article_id}/purge")
+def purge_article(request: Request, article_id: int):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); article = db.get(Article, article_id)
+        if not article: raise HTTPException(404)
+        if not article.is_deleted: raise HTTPException(400, "Chỉ xóa vĩnh viễn bài trong thùng rác.")
+        db.query(ArticleMute).filter(ArticleMute.article_id == article_id).delete()
+        db.query(Report).filter(Report.article_id == article_id).delete()
+        db.query(Comment).filter(Comment.article_id == article_id).delete()
+        title = article.title; db.delete(article)
+        log_action(db, me, "Xóa vĩnh viễn bài viết", title); db.commit()
+    return RedirectResponse("/admin?tab=trash", status_code=303)
+
+@app.post("/admin/comments/{comment_id}/restore")
+def restore_comment(request: Request, comment_id: int):
+    with SessionLocal() as db:
+        me = require_staff(request, db); comment = db.get(Comment, comment_id)
+        if not comment: raise HTTPException(404)
+        comment.is_deleted = False; log_action(db, me, "Khôi phục bình luận", f"#{comment.id}"); db.commit()
+    return RedirectResponse("/admin?tab=comments", status_code=303)
+
+@app.post("/admin/reports/{report_id}/status")
+def report_status(request: Request, report_id: int, status: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_staff(request, db); report = db.get(Report, report_id)
+        if not report: raise HTTPException(404)
+        if status not in ("open", "reviewed", "dismissed"): raise HTTPException(400)
+        report.status = status; log_action(db, me, "Cập nhật báo cáo", f"#{report.id}: {status}"); db.commit()
+    return RedirectResponse("/admin?tab=reports", status_code=303)
+
+@app.post("/admin/categories")
+def add_category(request: Request, name: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); name = name.strip()[:80]
+        if not name: raise HTTPException(400)
+        if not db.scalar(select(Category).where(Category.name == name)):
+            db.add(Category(name=name)); log_action(db, me, "Tạo chuyên mục", name); db.commit()
+    return RedirectResponse("/admin?tab=categories", status_code=303)
+
+@app.post("/admin/categories/{category_id}/delete")
+def delete_category(request: Request, category_id: int):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); category = db.get(Category, category_id)
+        if not category: raise HTTPException(404)
+        # Existing articles retain their category label.
+        name = category.name; db.delete(category); log_action(db, me, "Xóa chuyên mục", name); db.commit()
+    return RedirectResponse("/admin?tab=categories", status_code=303)
+
+@app.post("/admin/notices")
+def add_notice(request: Request, title: str = Form(...), content: str = Form(...)):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True)
+        title, content = title.strip()[:180], content.strip()
+        if not title or not content: raise HTTPException(400)
+        db.add(SiteNotice(title=title, content=content, created_by=me.id))
+        log_action(db, me, "Đăng thông báo", title); db.commit()
+    return RedirectResponse("/admin?tab=notices", status_code=303)
+
+@app.post("/admin/notices/{notice_id}/toggle")
+def toggle_notice(request: Request, notice_id: int):
+    with SessionLocal() as db:
+        me = require_staff(request, db, admin_only=True); notice = db.get(SiteNotice, notice_id)
+        if not notice: raise HTTPException(404)
+        notice.is_active = not notice.is_active; log_action(db, me, "Thay đổi thông báo", notice.title); db.commit()
+    return RedirectResponse("/admin?tab=notices", status_code=303)
