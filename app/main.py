@@ -55,6 +55,8 @@ class Article(Base):
     content: Mapped[str] = mapped_column(Text)
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     category_id: Mapped[Optional[int]] = mapped_column(ForeignKey("categories.id"), nullable=True)
+    # Legacy database column retained for compatibility with older schemas.
+    category_name: Mapped[str] = mapped_column("category", String(100), nullable=False, default="")
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     discussion_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -94,7 +96,7 @@ def migrate():
     additions = {
         "users": [("role", "VARCHAR(20) NOT NULL DEFAULT 'member'"), ("is_active", "BOOLEAN NOT NULL DEFAULT TRUE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
         "categories": [("slug", "VARCHAR(140)"), ("description", "VARCHAR(300) NOT NULL DEFAULT ''"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
-        "articles": [("excerpt", "VARCHAR(500) NOT NULL DEFAULT ''"), ("category_id", "INTEGER"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("discussion_locked", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
+        "articles": [("excerpt", "VARCHAR(500) NOT NULL DEFAULT ''"), ("category_id", "INTEGER"), ("category", "VARCHAR(100) NOT NULL DEFAULT ''"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("discussion_locked", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
         "comments": [("parent_id", "INTEGER"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
     }
     with engine.begin() as conn:
@@ -109,6 +111,20 @@ def migrate():
                     conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{col}" {ddl}'))
 
 migrate()
+
+# Keep the legacy articles.category column populated for older database schemas.
+with engine.begin() as conn:
+    conn.execute(text("""
+        UPDATE articles
+        SET category = COALESCE(
+            (SELECT categories.name
+             FROM categories
+             WHERE categories.id = articles.category_id),
+            category,
+            ''
+        )
+        WHERE category IS NULL OR category = ''
+    """))
 
 # Backfill slug values for databases created by older versions.
 def slugify(value: str) -> str:
@@ -283,8 +299,9 @@ def write_page(request: Request, db: Session = Depends(get_db)):
 def write_article(request: Request, title: str = Form(...), excerpt: str = Form(""), content: str = Form(...), category_id: int = Form(...), db: Session = Depends(get_db)):
     me = current_user(request, db)
     if not me: return go("/login")
-    if not db.get(Category, category_id): raise HTTPException(400, "Chuyên mục không hợp lệ")
-    article = Article(title=title.strip(), excerpt=excerpt.strip(), content=content.strip(), category_id=category_id, author_id=me.id)
+    category = db.get(Category, category_id)
+    if not category: raise HTTPException(400, "Chuyên mục không hợp lệ")
+    article = Article(title=title.strip(), excerpt=excerpt.strip(), content=content.strip(), category_id=category_id, category_name=category.name, author_id=me.id)
     db.add(article); db.commit(); db.refresh(article)
     return go(f"/article/{article.id}")
 
@@ -302,7 +319,13 @@ def edit_article(article_id: int, request: Request, title: str = Form(...), exce
     me = current_user(request, db); article = db.get(Article, article_id)
     if not me: return go("/login")
     if not article or (article.author_id != me.id and not staff(me)): raise HTTPException(403)
-    article.title, article.excerpt, article.content, article.category_id = title.strip(), excerpt.strip(), content.strip(), category_id
+    category = db.get(Category, category_id)
+    if not category: raise HTTPException(400, "Chuyên mục không hợp lệ")
+    article.title = title.strip()
+    article.excerpt = excerpt.strip()
+    article.content = content.strip()
+    article.category_id = category_id
+    article.category_name = category.name
     db.commit(); return go(f"/article/{article_id}")
 
 @app.post("/article/{article_id}/delete")
