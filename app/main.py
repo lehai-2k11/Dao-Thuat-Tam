@@ -59,6 +59,8 @@ class Article(Base):
     category_name: Mapped[str] = mapped_column("category", String(100), nullable=False, default="")
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     discussion_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Legacy column retained for compatibility with the existing PostgreSQL table.
+    legacy_locked: Mapped[bool] = mapped_column("locked", Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     author = relationship("User")
     category = relationship("Category")
@@ -96,7 +98,7 @@ def migrate():
     additions = {
         "users": [("role", "VARCHAR(20) NOT NULL DEFAULT 'member'"), ("is_active", "BOOLEAN NOT NULL DEFAULT TRUE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
         "categories": [("slug", "VARCHAR(140)"), ("description", "VARCHAR(300) NOT NULL DEFAULT ''"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
-        "articles": [("excerpt", "VARCHAR(500) NOT NULL DEFAULT ''"), ("category_id", "INTEGER"), ("category", "VARCHAR(100) NOT NULL DEFAULT ''"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("discussion_locked", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
+        "articles": [("excerpt", "VARCHAR(500) NOT NULL DEFAULT ''"), ("category_id", "INTEGER"), ("category", "VARCHAR(100) NOT NULL DEFAULT ''"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("discussion_locked", "BOOLEAN NOT NULL DEFAULT FALSE"), ("locked", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
         "comments": [("parent_id", "INTEGER"), ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"), ("created_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")],
     }
     with engine.begin() as conn:
@@ -301,7 +303,7 @@ def write_article(request: Request, title: str = Form(...), excerpt: str = Form(
     if not me: return go("/login")
     category = db.get(Category, category_id)
     if not category: raise HTTPException(400, "Chuyên mục không hợp lệ")
-    article = Article(title=title.strip(), excerpt=excerpt.strip(), content=content.strip(), category_id=category_id, category_name=category.name, author_id=me.id)
+    article = Article(title=title.strip(), excerpt=excerpt.strip(), content=content.strip(), category_id=category_id, category_name=category.name, author_id=me.id, discussion_locked=False, legacy_locked=False)
     db.add(article); db.commit(); db.refresh(article)
     return go(f"/article/{article.id}")
 
@@ -326,6 +328,7 @@ def edit_article(article_id: int, request: Request, title: str = Form(...), exce
     article.content = content.strip()
     article.category_id = category_id
     article.category_name = category.name
+    article.legacy_locked = article.discussion_locked
     db.commit(); return go(f"/article/{article_id}")
 
 @app.post("/article/{article_id}/delete")
@@ -340,7 +343,9 @@ def toggle_discussion(article_id: int, request: Request, db: Session = Depends(g
     me = current_user(request, db); article = db.get(Article, article_id)
     if not me: return go("/login")
     if not article or (article.author_id != me.id and not staff(me)): raise HTTPException(403)
-    article.discussion_locked = not article.discussion_locked; db.commit(); return go(f"/article/{article_id}")
+    article.discussion_locked = not article.discussion_locked
+    article.legacy_locked = article.discussion_locked
+    db.commit(); return go(f"/article/{article_id}")
 
 @app.post("/article/{article_id}/comment")
 def add_comment(article_id: int, request: Request, content: str = Form(...), parent_id: Optional[int] = Form(None), db: Session = Depends(get_db)):
