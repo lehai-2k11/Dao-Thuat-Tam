@@ -1,5 +1,0 @@
-{% extends "base.html" %}{% block content %}
-<section class="hero"><div class="eyebrow">THƯ VIỆN TƯ TƯỞNG · KHÔNG GIAN ĐÀM ĐẠO</div><h1>Đạo để suy ngẫm.<br><em>Thuật để vận dụng.</em></h1><p>Một nơi ghi chép, khảo luận và trao đổi về triết học, võ học cùng những phương pháp tu dưỡng bản thân.</p>{% if me %}<a class="button" href="/write">＋ Viết bài khảo luận</a>{% else %}<a class="button" href="/register">Bắt đầu hành trình</a>{% endif %}</section>
-<div class="section-head"><div><div class="eyebrow">GHI CHÉP & KHẢO LUẬN</div><h2>Bài viết mới</h2></div><span class="muted">{{ articles|length }} bài viết</span></div>
-{% if articles %}<div class="article-grid">{% for a in articles %}<a class="article-card" href="/article/{{ a.id }}"><span class="tag">{{ a.category }}</span><h3>{{ a.title }}</h3><p>{{ a.excerpt or (a.content[:150] ~ ('…' if a.content|length > 150 else '')) }}</p><div class="meta">Bởi {{ a.author.username }} · {{ a.created_at.strftime('%d/%m/%Y') }}</div></a>{% endfor %}</div>{% else %}<div class="empty"><div class="empty-mark">無</div><h3>Chưa có bài khảo luận</h3><p>Những suy ngẫm đầu tiên có thể bắt đầu từ đây.</p></div>{% endif %}
-{% endblock %}
