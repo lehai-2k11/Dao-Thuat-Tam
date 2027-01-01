@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{% block title %}Đạo Thuật Tâm{% endblock %}</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header class="top"><a class="brand" href="/"><span class="seal">道</span><span>ĐẠO THUẬT TÂM<small>道 · 術 · 心</small></span></a><nav><a href="/">Thư viện</a>{% if me %}<a href="/write">Viết bài</a>{% if me.role in ['admin','moderator'] %}<a class="admin-link" href="/admin">Quản trị</a>{% endif %}<span class="hello">{{ me.username }} · {{ {'admin':'Admin','moderator':'Moderator','member':'Thành viên'}[me.role] }}</span><form class="inline" method="post" action="/logout"><button class="linkbtn">Đăng xuất</button></form>{% else %}<a href="/login">Đăng nhập</a><a class="nav-cta" href="/register">Tham gia</a>{% endif %}</nav></header>
+{% if notices %}<div class="notice-strip"><strong>Thông báo:</strong>{% for n in notices %}<span>{{ n.title }} — {{ n.content }}</span>{% if not loop.last %}<span class="notice-sep"> · </span>{% endif %}{% endfor %}</div>{% endif %}
+<main>{% block content %}{% endblock %}</main><footer>ĐẠO THUẬT TÂM <span>— Học để hiểu, suy ngẫm để tự xét mình.</span></footer></body></html>
