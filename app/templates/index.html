@@ -1,5 +1,0 @@
-{% extends "base.html" %}{% block title %}Thư viện | Đạo Thuật Tâm{% endblock %}{% block content %}
-<section class="hero"><div class="eyebrow">THƯ VIỆN TƯ TƯỞNG · KHÔNG GIAN ĐÀM ĐẠO</div><h1>Đạo để suy ngẫm.<br><em>Thuật để vận dụng.</em></h1><p>Một nơi ghi chép, khảo luận và trao đổi về triết học, võ học cùng những phương pháp tu dưỡng bản thân.</p>{% if me %}<a class="button" href="/write">＋ Viết bài khảo luận</a>{% else %}<a class="button" href="/register">Bắt đầu hành trình</a>{% endif %}</section>
-<section class="library"><div class="section-head"><div><div class="eyebrow">GHI CHÉP &amp; KHẢO LUẬN</div><h2>Bài viết mới</h2><span class="muted">{{ categories|length }} chuyên mục · {{ totals.values()|sum }} bài viết</span></div></div>
-<div class="category-grid">{% for c in categories %}<a class="category-card" href="/category/{{ c.id }}"><span class="category-mark">道</span><div><h3>{{ c.name }}</h3><p>{{ c.description or 'Những ghi chép và khảo luận trong chuyên mục.' }}</p><span class="category-count">{{ totals[c.id] }} bài viết <span aria-hidden="true">↗</span></span></div></a>{% endfor %}</div></section>
-{% endblock %}
